@@ -10,9 +10,9 @@ import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from enum import Enum
-from typing import Optional, List
+from typing import Annotated, Optional, List
 
-from fastapi import FastAPI, Depends, HTTPException, Request, status, Query
+from fastapi import FastAPI, Depends, HTTPException, Request, status, Query, Path
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -30,6 +30,16 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 60
 RESET_TOKEN_EXPIRE_MINUTES = 15
 DB_FILE = os.environ.get("DB_FILE", os.path.join(BASE_DIR, "tasks.db"))
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"
+
+# Orígenes autorizados por CORS (BUG-06). Se pueden cambiar con la variable de entorno.
+ALLOWED_ORIGINS = [
+    o.strip() for o in os.environ.get(
+        "ALLOWED_ORIGINS", "http://127.0.0.1:8000,http://localhost:8000"
+    ).split(",") if o.strip()
+]
+BCRYPT_MAX_BYTES = 72          # Límite del algoritmo bcrypt (BUG-03)
+SQLITE_MAX_INT = 2**63 - 1     # Entero máximo que admite SQLite (BUG-05)
+TaskId = Annotated[int, Path(ge=1, le=SQLITE_MAX_INT)]
 
 # ==========================================
 # LOGGING DE AUDITORÍA
@@ -235,7 +245,7 @@ security = HTTPBearer()
 # CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"https?://.*",
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -276,6 +286,8 @@ class TaskPriority(str, Enum):
     ALTA = "alta"
 
 def validate_password_strength(v: str) -> str:
+    if len(v.encode("utf-8")) > BCRYPT_MAX_BYTES:
+        raise ValueError(f"La contraseña no debe superar los {BCRYPT_MAX_BYTES} bytes")
     if not re.search(r"[A-Z]", v):
         raise ValueError("La contraseña debe contener al menos una letra mayúscula")
     if not re.search(r"\d", v):
@@ -314,6 +326,12 @@ class ResetPasswordSchema(BaseModel):
     def password_complexity(cls, v: str) -> str:
         return validate_password_strength(v)
 
+def validate_title(v: Optional[str]) -> Optional[str]:
+    """Rechaza títulos formados solo por espacios (BUG-04)."""
+    if v is not None and not v.strip():
+        raise ValueError("El título no puede contener solo espacios")
+    return v
+
 class TaskCreateSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str = Field(..., min_length=3, max_length=120)
@@ -321,12 +339,16 @@ class TaskCreateSchema(BaseModel):
     status: TaskStatus = TaskStatus.PENDIENTE
     priority: Optional[TaskPriority] = TaskPriority.MEDIA
 
+    _check_title = field_validator("title")(validate_title)
+
 class TaskUpdateSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: Optional[str] = Field(None, min_length=3, max_length=120)
     description: Optional[str] = Field(None, max_length=1000)
     status: Optional[TaskStatus] = None
     priority: Optional[TaskPriority] = None
+
+    _check_title = field_validator("title")(validate_title)
 
 # ==========================================
 # UTILIDADES CRIPTOGRÁFICAS Y SESIÓN JWT
@@ -336,11 +358,21 @@ def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
+    # bcrypt no admite más de 72 bytes: ninguna cuenta puede tener esa contraseña
+    if len(plain_password.encode("utf-8")) > BCRYPT_MAX_BYTES:
+        return False
     return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
 
 def hash_token(token: str) -> str:
     """Hash SHA-256 para almacenamiento seguro de tokens de reseteo."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def deliver_reset_token(username: str, raw_token: str) -> None:
+    """
+    Entrega el token por un canal privado, nunca en la respuesta HTTP (BUG-02).
+    En el entorno local se simula el correo mostrándolo en la terminal del servidor.
+    """
+    print(f"[CORREO SIMULADO] Token de restablecimiento para {username}: {raw_token}", flush=True)
 
 def create_access_token(data: dict) -> str:
     to_encode = data.copy()
@@ -393,6 +425,15 @@ def serve_frontend():
 # ==========================================
 @app.post("/auth/register", status_code=status.HTTP_201_CREATED)
 def register(user_data: UserRegisterSchema, db: sqlite3.Connection = Depends(get_db)):
+    # El registro público solo crea estudiantes (BUG-01).
+    # Los docentes y administradores se crean en el servidor con crear_usuario.py
+    if user_data.role != UserRole.ESTUDIANTE:
+        audit_logger.warning(f"REGISTER FAIL - role_not_allowed: {user_data.role.value}")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="El registro público solo permite el rol estudiante"
+        )
+
     cursor = db.cursor()
     cursor.execute("SELECT id FROM users WHERE username = ?", (user_data.username,))
     if cursor.fetchone():
@@ -494,11 +535,10 @@ def forgot_password(
     )
     db.commit()
 
-    # Retorna mensaje genérico y entrega el token para fines de demostración académica / testing
-    return {
-        "message": "Si la cuenta existe, se ha procesado la solicitud de restablecimiento.",
-        "reset_token": raw_token
-    }
+    deliver_reset_token(forgot_data.username, raw_token)
+
+    # Misma respuesta exista o no la cuenta
+    return {"message": "Si la cuenta existe, se ha procesado la solicitud de restablecimiento."}
 
 @app.post("/auth/reset-password")
 def reset_password(
@@ -605,7 +645,7 @@ def search_tasks(
 
 @app.get("/tasks/{task_id}")
 def get_task(
-    task_id: int,
+    task_id: TaskId,
     current_user: dict = Depends(get_current_user),
     db: sqlite3.Connection = Depends(get_db)
 ):
@@ -627,7 +667,7 @@ def get_task(
 
 @app.put("/tasks/{task_id}")
 def update_task(
-    task_id: int,
+    task_id: TaskId,
     task_data: TaskUpdateSchema,
     current_user: dict = Depends(get_current_user),
     db: sqlite3.Connection = Depends(get_db)
@@ -670,7 +710,7 @@ def update_task(
 
 @app.delete("/tasks/{task_id}")
 def delete_task(
-    task_id: int,
+    task_id: TaskId,
     current_user: dict = Depends(get_current_user),
     db: sqlite3.Connection = Depends(get_db)
 ):

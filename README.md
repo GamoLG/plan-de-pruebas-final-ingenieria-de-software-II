@@ -57,7 +57,7 @@ sequenceDiagram
     API->>API: Calcular SHA-256(token)
     API->>DB: Guardar token_hash con expiración corta (15 min)
     API->>Log: PASSWORD_RESET_REQUEST {username, IP} (sin exponer token)
-    API-->>U: HTTP 200 OK ("Si la cuenta existe...", reset_token)
+    API-->>U: HTTP 200 OK ("Si la cuenta existe...") sin exponer el token
 
     Note over U,API: 2. Cambio de Contraseña y Revocación
     U->>API: POST /auth/reset-password {token, new_password}
@@ -93,9 +93,11 @@ sequenceDiagram
 5. **Revocación de Sesión al Cambiar Contraseña:** Campo token_version por usuario; al cambiar credenciales se invalidan todos los JWT antiguos.
 6. **Restablecimiento de Contraseña Resistente:**
    - Token generado con secrets.token_urlsafe(32).
+   - El token nunca se devuelve en la respuesta; en local se muestra en la terminal del servidor (correo simulado).
    - Solo se almacena el hash SHA-256 del token.
    - Expiración de 15 minutos, un solo uso e invalidación de tokens previos.
 7. **Control de Acceso Basado en Roles (RBAC):**
+   - El registro público solo crea estudiantes (403 para otros roles). Docentes y administradores se crean en el servidor: `python crear_usuario.py <usuario> <rol>`.
    - Estudiante: solo sus propias tareas.
    - Docente: visualización de todas las tareas.
    - Administrador: lectura, edición y eliminación global.
@@ -139,7 +141,9 @@ PRACTICA-4-INGENIERIA-DE-SOFTWARE-II/
 ├── src/
 │   └── main.py                 # API principal (FastAPI)
 ├── tests/
-│   └── test_security.py        # Suite de 19 pruebas automatizadas
+│   ├── conftest.py             # Base de datos de prueba y fixtures
+│   ├── test_security.py        # Suite de 19 pruebas automatizadas
+│   └── test_defectos.py        # 6 pruebas de verificación de defectos
 ├── apps/
 │   ├── app_vulnerable.py       # Versión intencionalmente vulnerable (SAST)
 │   └── app_segura.py           # Versión refactorizada

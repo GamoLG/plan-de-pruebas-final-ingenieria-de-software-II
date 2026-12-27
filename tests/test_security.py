@@ -1,30 +1,8 @@
-import os
-import sys
 import datetime
-import pytest
 import jwt
-from fastapi.testclient import TestClient
-
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from src.main import app, DB_FILE, init_db, reset_security_state, SECRET_KEY, ALGORITHM
-
-client = TestClient(app)
-
-@pytest.fixture(scope="module", autouse=True)
-def setup_test_db():
-    if os.path.exists(DB_FILE):
-        os.remove(DB_FILE)
-    init_db()
-    yield
-    if os.path.exists(DB_FILE):
-        os.remove(DB_FILE)
-
-@pytest.fixture(autouse=True)
-def reset_security():
-    """Limpia bloqueos e historiales entre cada test."""
-    reset_security_state()
-    yield
-    reset_security_state()
+import pytest
+from src.main import SECRET_KEY, ALGORITHM
+from conftest import client
 
 @pytest.mark.login
 def test_01_registro_y_login_seguro():
@@ -51,7 +29,7 @@ def test_01_registro_y_login_seguro():
     })
     assert r_fail.status_code == 401
 
-def test_02_validacion_servidor_y_anti_mass_assignment():
+def test_02_validacion_servidor_y_anti_mass_assignment(estudiante_a):
     token = client.post("/auth/login", json={
         "username": "estudiante_a",
         "password": "Password123!"
@@ -73,7 +51,7 @@ def test_02_validacion_servidor_y_anti_mass_assignment():
     }, headers=headers)
     assert r_status.status_code == 422
 
-def test_03_control_acceso_anti_idor():
+def test_03_control_acceso_anti_idor(estudiante_a):
     # Registrar estudiante B
     client.post("/auth/register", json={
         "username": "estudiante_b",
@@ -101,12 +79,14 @@ def test_03_control_acceso_anti_idor():
     r_idor_del = client.delete(f"/tasks/{task_id}", headers={"Authorization": f"Bearer {token_b}"})
     assert r_idor_del.status_code == 403
 
-def test_04_prevencion_inyeccion_sql():
+def test_04_prevencion_inyeccion_sql(estudiante_a):
     token_a = client.post("/auth/login", json={
         "username": "estudiante_a",
         "password": "Password123!"
     }).json()["access_token"]
     headers = {"Authorization": f"Bearer {token_a}"}
+
+    client.post("/tasks", json={"title": "Tarea de control"}, headers=headers)
 
     # Inyección SQL clásica en el parámetro de búsqueda
     sqli_payload = "' OR 1=1 --"
@@ -114,13 +94,15 @@ def test_04_prevencion_inyeccion_sql():
     assert r_search.status_code == 200
     assert len(r_search.json()) == 0
 
-def test_05_rbac_docente_y_administrador():
+def test_05_rbac_docente_y_administrador(estudiante_a, docente_1, admin_1):
+    # Tarea de un estudiante, visible para el docente
+    token_a = client.post("/auth/login", json={
+        "username": "estudiante_a",
+        "password": "Password123!"
+    }).json()["access_token"]
+    client.post("/tasks", json={"title": "Tarea de A"}, headers={"Authorization": f"Bearer {token_a}"})
+
     # 1. Docente
-    client.post("/auth/register", json={
-        "username": "docente_1",
-        "password": "DocentePassword123!",
-        "role": "docente"
-    })
     token_docente = client.post("/auth/login", json={
         "username": "docente_1",
         "password": "DocentePassword123!"
@@ -132,11 +114,6 @@ def test_05_rbac_docente_y_administrador():
     assert len(r_list.json()) >= 1
 
     # 2. Administrador
-    client.post("/auth/register", json={
-        "username": "admin_1",
-        "password": "AdminPassword123!",
-        "role": "administrador"
-    })
     token_admin = client.post("/auth/login", json={
         "username": "admin_1",
         "password": "AdminPassword123!"
@@ -155,7 +132,7 @@ def test_05_rbac_docente_y_administrador():
     r_edit = client.put(f"/tasks/{admin_task_id}", json={"status": "completada"}, headers=headers_admin)
     assert r_edit.status_code == 200
 
-def test_06_ciclo_crud_completo_con_endpoint_id():
+def test_06_ciclo_crud_completo_con_endpoint_id(estudiante_a):
     token_a = client.post("/auth/login", json={
         "username": "estudiante_a",
         "password": "Password123!"
@@ -195,7 +172,7 @@ def test_06_ciclo_crud_completo_con_endpoint_id():
 # PRUEBAS GUÍA 4 - EJERCICIO 1.2: AUTENTICACIÓN RESISTENTE
 # ========================================================
 @pytest.mark.login
-def test_07_fuerza_bruta_bloqueo_progresivo():
+def test_07_fuerza_bruta_bloqueo_progresivo(estudiante_a):
     """Simula ataque de fuerza bruta; verifica bloqueo temporal 429."""
     username = "estudiante_a"
 
@@ -210,22 +187,15 @@ def test_07_fuerza_bruta_bloqueo_progresivo():
     assert "bloqueo" in r_blocked.json()["detail"].lower()
 
 @pytest.mark.login
-def test_08_restablecimiento_contrasena_un_solo_uso():
+def test_08_restablecimiento_contrasena_un_solo_uso(estudiante_b, correo):
     """Solicita token, restablece contraseña y verifica que el token no se pueda reutilizar."""
     username = "estudiante_b"
-
-    # Asegura que el usuario exista si se ejecuta solo el marcador -m login
-    client.post("/auth/register", json={
-        "username": username,
-        "password": "Password456!",
-        "role": "estudiante"
-    })
 
     # 1. Solicitar restablecimiento
     r_forgot = client.post("/auth/forgot-password", json={"username": username})
     assert r_forgot.status_code == 200
-    reset_token = r_forgot.json().get("reset_token")
-    assert reset_token is not None
+    assert "reset_token" not in r_forgot.json()
+    reset_token = correo[username]
 
     # 2. Restablecer con nueva contraseña
     new_pass = "NewSecretPassword2026!"
@@ -248,10 +218,10 @@ def test_08_restablecimiento_contrasena_un_solo_uso():
     assert r_login.status_code == 200
 
 @pytest.mark.login
-def test_09_revocacion_sesion_al_cambiar_contrasena():
+def test_09_revocacion_sesion_al_cambiar_contrasena(estudiante_b, correo):
     """Un token JWT emitido antes de un cambio de contraseña queda revocado (401)."""
     username = "estudiante_b"
-    current_pass = "NewSecretPassword2026!"
+    current_pass = "Password456!"
 
     # 1. Login y obtención de sesión activa
     token_old = client.post("/auth/login", json={"username": username, "password": current_pass}).json()["access_token"]
@@ -263,7 +233,8 @@ def test_09_revocacion_sesion_al_cambiar_contrasena():
 
     # 2. Se restablece/cambia la contraseña
     r_forgot = client.post("/auth/forgot-password", json={"username": username})
-    reset_token = r_forgot.json()["reset_token"]
+    assert r_forgot.status_code == 200
+    reset_token = correo[username]
 
     r_reset = client.post("/auth/reset-password", json={
         "token": reset_token,
@@ -277,7 +248,7 @@ def test_09_revocacion_sesion_al_cambiar_contrasena():
     assert "revocada" in r_revoked.json()["detail"].lower()
 
 @pytest.mark.login
-def test_10_sesion_expirada():
+def test_10_sesion_expirada(estudiante_a):
     """Un token JWT con fecha de expiración vencida retorna 401 Unauthorized."""
     # Generar token JWT con exp en el pasado (-10 segundos)
     expired_payload = {
@@ -296,7 +267,7 @@ def test_10_sesion_expirada():
 # ========================================================
 # PRUEBAS ACTIVIDAD 3 (Ejercicio 3.1): VALIDACIÓN ROBUSTA
 # ========================================================
-def test_11_campo_vacio_titulo():
+def test_11_campo_vacio_titulo(estudiante_a):
     """Título vacío debe rechazarse con 422."""
     token = client.post("/auth/login", json={
         "username": "estudiante_a",
@@ -307,7 +278,7 @@ def test_11_campo_vacio_titulo():
     r = client.post("/tasks", json={"title": "", "status": "pendiente"}, headers=headers)
     assert r.status_code == 422
 
-def test_12_campo_demasiado_largo():
+def test_12_campo_demasiado_largo(estudiante_a):
     """Título mayor a 120 caracteres debe rechazarse con 422."""
     token = client.post("/auth/login", json={
         "username": "estudiante_a",
@@ -319,7 +290,7 @@ def test_12_campo_demasiado_largo():
     r = client.post("/tasks", json={"title": titulo_largo, "status": "pendiente"}, headers=headers)
     assert r.status_code == 422
 
-def test_13_estado_invalido():
+def test_13_estado_invalido(estudiante_a):
     """Estado no permitido debe rechazarse con 422."""
     token = client.post("/auth/login", json={
         "username": "estudiante_a",
@@ -330,7 +301,7 @@ def test_13_estado_invalido():
     r = client.post("/tasks", json={"title": "Tarea test", "status": "hackeado"}, headers=headers)
     assert r.status_code == 422
 
-def test_14_campo_extra_inyectado():
+def test_14_campo_extra_inyectado(estudiante_a):
     """Campo adicional como role:'admin' debe rechazarse con 422 (extra=forbid)."""
     token = client.post("/auth/login", json={
         "username": "estudiante_a",
@@ -345,7 +316,7 @@ def test_14_campo_extra_inyectado():
     }, headers=headers)
     assert r.status_code == 422
 
-def test_15_caracteres_especiales_y_unicode():
+def test_15_caracteres_especiales_y_unicode(estudiante_a):
     """Caracteres especiales y Unicode se aceptan pero no causan SQLi ni XSS."""
     token = client.post("/auth/login", json={
         "username": "estudiante_a",
@@ -375,29 +346,31 @@ def test_15_caracteres_especiales_y_unicode():
     assert "<script>alert('xss')</script>" in titles  # Se guardó como texto, no ejecutó
 
 def test_16_sin_token_autenticacion():
-    """Acceso sin token debe retornar 403 (no autorizado)."""
+    """Acceso sin token debe retornar 401 (no autenticado)."""
     r = client.get("/tasks")
-    assert r.status_code in [401, 403]
+    assert r.status_code == 401
 
     r = client.post("/tasks", json={"title": "Sin auth", "status": "pendiente"})
-    assert r.status_code in [401, 403]
+    assert r.status_code == 401
 
     r = client.put("/tasks/1", json={"title": "Hack"})
-    assert r.status_code in [401, 403]
+    assert r.status_code == 401
 
     r = client.delete("/tasks/1")
-    assert r.status_code in [401, 403]
+    assert r.status_code == 401
 
 # ========================================================
 # PRUEBAS ACTIVIDAD 4 (Ejercicio 4.1): BÚSQUEDA SEGURA
 # ========================================================
-def test_17_busqueda_sqli_parametrizada():
+def test_17_busqueda_sqli_parametrizada(estudiante_a):
     """Payloads SQLi en búsqueda no alteran la consulta (prepared statements)."""
     token = client.post("/auth/login", json={
         "username": "estudiante_a",
         "password": "Password123!"
     }).json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
+
+    client.post("/tasks", json={"title": "Tarea de control"}, headers=headers)
 
     sqli_payloads = [
         "' OR 1=1 --",
@@ -409,9 +382,12 @@ def test_17_busqueda_sqli_parametrizada():
     for payload in sqli_payloads:
         r = client.get(f"/tasks/search?q={payload}", headers=headers)
         assert r.status_code == 200
-        # No debe devolver todas las tareas (el OR 1=1 no funcionó)
+        assert r.json() == []  # La carga se trató como texto
 
-def test_18_busqueda_cadena_larga():
+    # La tabla sigue intacta
+    assert len(client.get("/tasks", headers=headers).json()) == 1
+
+def test_18_busqueda_cadena_larga(estudiante_a):
     """Búsqueda con cadena muy larga: el servidor responde sin error 500."""
     token = client.post("/auth/login", json={
         "username": "estudiante_a",
@@ -423,7 +399,7 @@ def test_18_busqueda_cadena_larga():
     r = client.get(f"/tasks/search?q={'A'*51}", headers=headers)
     assert r.status_code == 422  # Excede max_length
 
-def test_19_valores_nulos_en_body():
+def test_19_valores_nulos_en_body(estudiante_a):
     """Valores nulos en campos requeridos deben rechazarse."""
     token = client.post("/auth/login", json={
         "username": "estudiante_a",
