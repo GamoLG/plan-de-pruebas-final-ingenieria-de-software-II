@@ -1,0 +1,12 @@
+$kind: collection
+description: ""
+variables:
+  baseUrl: http://127.0.0.1:8000
+  token: ""
+  taskId: ""
+auth:
+  - id: b3caf433-1ac0-4d73-9992-7b06413bcdea
+    type: bearer
+    name: bearer auth
+    credentials:
+      token: "{{token}}"

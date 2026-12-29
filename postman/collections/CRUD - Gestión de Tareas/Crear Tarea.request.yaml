@@ -1,0 +1,23 @@
+$kind: http-request
+url: "{{baseUrl}}/tasks"
+method: POST
+headers:
+  Content-Type: application/json
+body:
+  type: json
+  content: |-
+    {
+      "title": "Tarea de prueba Postman",
+      "status": "pendiente"
+    }
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test("Código 201", function () {
+          pm.response.to.have.status(201);
+      });
+      if (pm.response.code === 201) {
+          pm.collectionVariables.set("taskId", pm.response.json().task_id);
+      }
+    language: text/javascript
+order: 4000

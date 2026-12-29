@@ -1,0 +1,23 @@
+$kind: http-request
+url: "{{baseUrl}}/auth/register"
+method: POST
+headers:
+  Content-Type: application/json
+body:
+  type: json
+  content: |-
+    {
+      "username": "estudiante_a",
+      "password": "Password123!",
+      "role": "estudiante"
+    }
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test("Código 201", function () {
+          pm.response.to.have.status(201);
+      });
+    language: text/javascript
+order: 2000

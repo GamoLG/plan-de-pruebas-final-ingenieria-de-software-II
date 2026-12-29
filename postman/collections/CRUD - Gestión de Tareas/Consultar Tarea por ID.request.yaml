@@ -1,0 +1,14 @@
+$kind: http-request
+url: "{{baseUrl}}/tasks/{{taskId}}"
+method: GET
+scripts:
+  - type: afterResponse
+    code: |-
+      pm.test("Código 200", function () {
+          pm.response.to.have.status(200);
+      });
+      pm.test("El título coincide", function () {
+          pm.expect(pm.response.json().title).to.eql("Tarea de prueba Postman");
+      });
+    language: text/javascript
+order: 6000
